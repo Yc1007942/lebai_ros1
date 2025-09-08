@@ -1,0 +1,30 @@
+<launch>
+  <!-- Le Bai Gripper ROS 1 Launch File -->
+  
+  <arg name="port" default="/dev/ttyUSB0" />
+  <arg name="slave" default="1" />
+  <arg name="baudrate" default="115200" />
+  <arg name="publish_rate_hz" default="10.0" />
+  <arg name="node_name" default="lebai_gripper" />
+
+  <node name="$(arg node_name)" pkg="lebai_gripper_ros1" type="lebai_gripper_node" output="screen">
+    <param name="port" value="$(arg port)" />
+    <param name="slave" value="$(arg slave)" />
+    <param name="baudrate" value="$(arg baudrate)" />
+    <param name="publish_rate_hz" value="$(arg publish_rate_hz)" />
+    
+    <!-- Remap topics if needed -->
+    <remap from="cmd/position" to="lebai_gripper/cmd/position" />
+    <remap from="cmd/force" to="lebai_gripper/cmd/force" />
+    <remap from="cmd/speed" to="lebai_gripper/cmd/speed" />
+    
+    <remap from="state/position" to="lebai_gripper/state/position" />
+    <remap from="state/torque" to="lebai_gripper/state/torque" />
+    <remap from="state/done" to="lebai_gripper/state/done" />
+    <remap from="state/homed" to="lebai_gripper/state/homed" />
+    
+    <remap from="home" to="lebai_gripper/home" />
+    <remap from="disable_autohome" to="lebai_gripper/disable_autohome" />
+  </node>
+
+</launch>

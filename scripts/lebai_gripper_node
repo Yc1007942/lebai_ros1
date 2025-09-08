@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+ROS 1 driver for Le Bai RS485 Modbus gripper.
+
+Usage:
+    roslaunch lebai_gripper_ros1 lebai_gripper.launch port:=/dev/ttyUSB0
+    
+Topics:
+    Publishers:
+      /lebai_gripper/state/position : std_msgs/UInt8
+      /lebai_gripper/state/torque   : std_msgs/UInt8
+      /lebai_gripper/state/done     : std_msgs/Bool
+      /lebai_gripper/state/homed    : std_msgs/Bool
+
+    Subscribers:
+      /lebai_gripper/cmd/position : std_msgs/UInt8 (0..100)
+      /lebai_gripper/cmd/force    : std_msgs/UInt8 (0..100)
+      /lebai_gripper/cmd/speed    : std_msgs/UInt8 (0..100)
+
+    Services:
+      /lebai_gripper/home              : std_srvs/Trigger
+      /lebai_gripper/disable_autohome  : std_srvs/SetBoolRequest/Response
+
+Parameters:
+    ~port (string)   : Serial port (e.g., /dev/ttyUSB0, COM3)
+    ~slave (int)     : Modbus slave address (default 1)
+    ~baudrate (int)  : Baudrate (default 115200)
+    ~publish_rate_hz (double): State publish rate (default 10.0)
+"""
+
+import rospy
+import time
+from typing import Optional
+
+from std_msgs.msg import UInt8, Bool
+from std_srvs.srv import Trigger, TriggerResponse, SetBool, SetBoolResponse
+from pymodbus.client import ModbusSerialClient
+from pymodbus.exceptions import ModbusException
+
+# Modbus holding register addresses (use raw 0x9Cxx form with pymodbus)
+REG_POS_SET      = 0x9C40  # 40000
+REG_FORCE_SET    = 0x9C41  # 40001
+REG_POS_READ     = 0x9C45  # 40005
+REG_TORQUE_READ  = 0x9C46  # 40006
+REG_DONE_READ    = 0x9C47  # 40007
+REG_HOME_CMD     = 0x9C48  # 40008
+REG_NOT_HOMED    = 0x9C49  # 40009 (1=not homed, 0=homed)
+REG_SPEED_RW     = 0x9C4A  # 40010
+REG_SPEED_SAVE   = 0x9C4B  # 40011
+REG_AUTOHOME_CFG = 0x9C9A  # 40090
+REG_SET_ADDR     = 0x9C9B  # 40091
+
+class LebaiGripper:
+    def __init__(self, port: str, slave: int = 1, baudrate: int = 115200, parity: str = "N", stopbits: int = 1, timeout: float = 1.0):
+        self.client = ModbusSerialClient(
+            port=port,
+            baudrate=baudrate,
+            bytesize=8,
+            parity=parity,
+            stopbits=stopbits,
+            timeout=timeout
+        )
+        self.slave = slave
+
+    def connect(self):
+        if not self.client.connect():
+            raise RuntimeError("Failed to open serial port")
+
+    def close(self):
+        try:
+            self.client.close()
+        except Exception:
+            pass
+
+    def _wr(self, addr: int, value: int):
+        rq = self.client.write_register(address=addr, value=int(value), device_id=self.slave)
+        if rq.isError():
+            raise ModbusException(f"Write failed @0x{addr:04X}: {rq}")
+
+    def _rd1(self, addr: int) -> int:
+        rr = self.client.read_holding_registers(address=addr, count=1, device_id=self.slave)
+        if rr.isError() or not hasattr(rr, "registers"):
+            raise ModbusException(f"Read failed @0x{addr:04X}: {rr}")
+        return int(rr.registers[0])
+
+    def set_position(self, pos: int):
+        self._wr(REG_POS_SET, max(0, min(100, pos)))
+
+    def set_force(self, force: int):
+        self._wr(REG_FORCE_SET, max(0, min(100, force)))
+
+    def set_speed(self, speed: int):
+        self._wr(REG_SPEED_RW, max(0, min(100, speed)))
+
+    def read_position(self) -> int:
+        return self._rd1(REG_POS_READ)
+
+    def read_torque(self) -> int:
+        return self._rd1(REG_TORQUE_READ)
+
+    def is_done(self) -> bool:
+        return bool(self._rd1(REG_DONE_READ))
+
+    def is_homed(self) -> bool:
+        return not bool(self._rd1(REG_NOT_HOMED))
+
+    def home(self):
+        self._wr(REG_HOME_CMD, 1)
+
+
+class LebaiGripperNode:
+    def __init__(self):
+        rospy.init_node('lebai_gripper')
+        port = rospy.get_param('~port', '/dev/ttyUSB0')
+        slave = rospy.get_param('~slave', 1)
+        baudrate = rospy.get_param('~baudrate', 115200)
+        publish_rate_hz = rospy.get_param('~publish_rate_hz', 10.0)
+        self.gripper = LebaiGripper(port=port, slave=slave, baudrate=baudrate)
+        rospy.loginfo(f"Connecting to LeBai gripper on {port} @ {baudrate} (slave={slave})")
+        self.gripper.connect()
+        self.pub_pos = rospy.Publisher('state/position', UInt8, queue_size=10)
+        self.pub_torque = rospy.Publisher('state/torque', UInt8, queue_size=10)
+        self.pub_done = rospy.Publisher('state/done', Bool, queue_size=10)
+        self.pub_homed = rospy.Publisher('state/homed', Bool, queue_size=10)
+        self.sub_pos = rospy.Subscriber('cmd/position', UInt8, self.cb_set_position)
+        self.sub_force = rospy.Subscriber('cmd/force', UInt8, self.cb_set_force)
+        self.sub_speed = rospy.Subscriber('cmd/speed', UInt8, self.cb_set_speed)
+        self.srv_home = rospy.Service('home', Trigger, self.srv_home_cb)
+        self.srv_disable_autohome = rospy.Service('disable_autohome', SetBool, self.srv_disable_autohome_cb)
+        self.timer = rospy.Timer(rospy.Duration(1.0 / publish_rate_hz), self.timer_cb)
+        
+        rospy.loginfo("LeBai gripper node ready")
+
+    def cb_set_position(self, msg):
+        try:
+            self.gripper.set_position(msg.data)
+        except Exception as e:
+            rospy.logerr(f"Failed to set position: {e}")
+
+    def cb_set_force(self, msg):
+        try:
+            self.gripper.set_force(msg.data)
+        except Exception as e:
+            rospy.logerr(f"Failed to set force: {e}")
+
+    def cb_set_speed(self, msg):
+        try:
+            self.gripper.set_speed(msg.data)
+        except Exception as e:
+            rospy.logerr(f"Failed to set speed: {e}")
+
+    def srv_home_cb(self, req):
+        try:
+            self.gripper.home()
+            return TriggerResponse(success=True, message="Homing initiated")
+        except Exception as e:
+            rospy.logerr(f"Homing failed: {e}")
+            return TriggerResponse(success=False, message=str(e))
+
+    def srv_disable_autohome_cb(self, req):
+        try:
+            self.gripper._wr(REG_AUTOHOME_CFG, 0 if req.data else 1)
+            if req.data:
+                self.gripper._wr(REG_SPEED_SAVE, 1)
+            return SetBoolResponse(success=True, message=f"Autohome {'disabled' if req.data else 'enabled'}")
+        except Exception as e:
+            rospy.logerr(f"Failed to configure autohome: {e}")
+            return SetBoolResponse(success=False, message=str(e))
+
+    def timer_cb(self, event):
+        try:
+            pos_msg = UInt8()
+            pos_msg.data = self.gripper.read_position()
+            self.pub_pos.publish(pos_msg)
+
+            torque_msg = UInt8()
+            torque_msg.data = self.gripper.read_torque()
+            self.pub_torque.publish(torque_msg)
+
+            done_msg = Bool()
+            done_msg.data = self.gripper.is_done()
+            self.pub_done.publish(done_msg)
+
+            homed_msg = Bool()
+            homed_msg.data = self.gripper.is_homed()
+            self.pub_homed.publish(homed_msg)
+
+        except Exception as e:
+            rospy.logerr_throttle(1.0, f"Failed to read gripper state: {e}")
+
+    def shutdown(self):
+        rospy.loginfo("Shutting down gripper node...")
+        if hasattr(self, 'timer'):
+            self.timer.shutdown()
+        if hasattr(self, 'gripper'):
+            self.gripper.close()
+
+
+if __name__ == "__main__":
+    try:
+        node = LebaiGripperNode()
+        rospy.on_shutdown(node.shutdown)
+        rospy.spin()
+    except rospy.ROSInterruptException:
+        pass
+    except Exception as e:
+        rospy.logerr(f"Node failed: {e}")
